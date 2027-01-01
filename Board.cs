@@ -35,6 +35,7 @@ namespace ViewSplit
         private GuideRef sel = GuideRef.None;
         private GuideRef heldGuide = GuideRef.None;
         private int heldCell = -1;
+        private int hoverCell = -1;
         private int edge;
         private Point origin;
         private Int32Rect initial;
@@ -143,6 +144,8 @@ namespace ViewSplit
                         ShowNames(idx);
                     }
                 };
+                btn.MouseEnter += delegate { hoverCell = idx; InvalidateVisual(); };
+                btn.MouseLeave += delegate { if (hoverCell == idx) { hoverCell = -1; InvalidateVisual(); } };
                 buttons[i] = btn;
                 Children.Add(btn);
             }
@@ -350,7 +353,7 @@ namespace ViewSplit
                 tb.VerticalAlignment = VerticalAlignment.Center;
                 btn.Content = tb;
                 btn.Foreground = active ? Brushes.White : (trimmed ? violet : ink);
-                btn.Background = active ? violet : (trimmed ? light : (singleRow ? Brushes.White : Art.Color("#EBFFFFFF")));
+                btn.Background = active ? violet : (trimmed ? light : Brushes.White);
                 btn.BorderBrush = (active || trimmed) ? violet : Art.Color("#D9D9E5");
 
                 Int32Rect b = State.Box(i);
@@ -371,7 +374,11 @@ namespace ViewSplit
             if (State == null || ActualWidth < 38 || ActualHeight < 100) return;
 
             bool singleRow = (State.RowCount == 1);
-            double bottomPad = singleRow ? 84.0 : 28.0;
+            int rows = Math.Max(1, State.RowCount);
+            double btnH = singleRow ? 34.0 : (rows <= 3 ? 24.0 : 21.0);
+            double rowGap = 4.0;
+            double stripHeight = singleRow ? 34.0 : (rows * btnH + (rows - 1) * rowGap);
+            double bottomPad = singleRow ? 84.0 : Math.Min(ActualHeight * 0.42, stripHeight + 34.0);
             double sidePad = singleRow ? 34.0 : 42.0;
 
             scale = Math.Min((ActualWidth - sidePad) / State.W, (ActualHeight - bottomPad) / State.H);
@@ -379,7 +386,7 @@ namespace ViewSplit
 
             double drawW = State.W * scale;
             double drawH = State.H * scale;
-            double topOffset = 19.0 + (ActualHeight - bottomPad - drawH) * 0.5;
+            double topOffset = 14.0 + (ActualHeight - bottomPad - drawH) * 0.5;
             Area = new Rect((ActualWidth - drawW) * 0.5, topOffset, drawW, drawH);
 
             if (singleRow)
@@ -393,6 +400,7 @@ namespace ViewSplit
                 for (int i = 0; i < n; i++)
                 {
                     Button btn = buttons[i];
+                    btn.Height = btnH;
                     btn.Width = btnW;
                     double cx = Area.Left + 0.5 * scale * (State.VCenter(0, i - 1) + State.VCenter(0, i));
                     double minC = leftBase + btnW * 0.5 + i * stepW;
@@ -411,21 +419,34 @@ namespace ViewSplit
             }
             else
             {
-                for (int i = 0; i < buttons.Length; i++)
+                // Place all multi-row label pills cleanly BELOW the image (1 row per grid row)
+                // so zero pixels of any card, caption, or artwork are ever covered.
+                double startY = Area.Bottom + 12.0;
+                double maxAvailW = Math.Max(200.0, ActualWidth - 36.0);
+                double baseStripW = Math.Max(Math.Min(maxAvailW, drawW), Math.Min(maxAvailW, 640.0));
+                double stripLeft = (ActualWidth - baseStripW) * 0.5;
+
+                for (int r = 0; r < rows; r++)
                 {
-                    Rect cellRect = CanvasBox(State.Full(i));
-                    Button btn = buttons[i];
-                    double maxW = Math.Max(30.0, cellRect.Width - 10.0);
-                    double idealW = Math.Min(108.0, maxW);
-                    btn.Width = idealW;
-                    btn.Visibility = (cellRect.Width >= 34 && cellRect.Height >= 30) ? Visibility.Visible : Visibility.Collapsed;
+                    int cols = State.Rows[r].ColCount;
+                    double topY = startY + r * (btnH + rowGap);
+                    bool fits = (topY + btnH <= ActualHeight - 2.0);
+                    double gapX = 5.0;
+                    double btnW = Math.Min(108.0, Math.Max(42.0, (baseStripW - gapX * (cols - 1)) / cols));
+                    double totalRowW = cols * btnW + Math.Max(0, cols - 1) * gapX;
+                    double rowLeft = stripLeft + (baseStripW - totalRowW) * 0.5;
 
-                    double left = cellRect.Left + (cellRect.Width - idealW) * 0.5;
-                    double top = cellRect.Bottom - btn.Height - 6.0;
-                    if (top < cellRect.Top + 4.0) top = cellRect.Top + (cellRect.Height - btn.Height) * 0.5;
-
-                    Canvas.SetLeft(btn, left);
-                    Canvas.SetTop(btn, top);
+                    for (int c = 0; c < cols; c++)
+                    {
+                        int idx = State.CellIndex(r, c);
+                        Button btn = buttons[idx];
+                        btn.Height = btnH;
+                        btn.Width = btnW;
+                        btn.FontSize = (rows <= 3) ? 11.5 : 10.5;
+                        Canvas.SetLeft(btn, rowLeft + c * (btnW + gapX));
+                        Canvas.SetTop(btn, topY);
+                        btn.Visibility = fits ? Visibility.Visible : Visibility.Collapsed;
+                    }
                 }
             }
         }
@@ -585,6 +606,13 @@ namespace ViewSplit
                     }
                 }
                 return;
+            }
+
+            // Subtle highlight when hovering a label pill below the image
+            if (!Editing && hoverCell >= 0 && hoverCell < State.ViewCount)
+            {
+                Rect hRect = CanvasBox(State.Box(hoverCell));
+                d.DrawRectangle(Art.Color("#225946DD"), new Pen(violet, 2.0), hRect);
             }
 
             // Active row highlight bar on left margin when multi-row

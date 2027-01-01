@@ -214,36 +214,52 @@ namespace ViewSplit
 
         private int Distance(int offset)
         {
+            return DistanceTo(offset, Background);
+        }
+
+        private int DistanceTo(int offset, byte[] target)
+        {
             int a = pixels[offset + 3];
-            int ba = Background[3];
+            int ba = target[3];
             int d = Math.Abs(a - ba);
             for (int c = 0; c < 3; c++)
             {
-                int cd = Math.Abs(pixels[offset + c] * a - Background[c] * ba) / 255;
+                int cd = Math.Abs(pixels[offset + c] * a - target[c] * ba) / 255;
                 if (cd > d) d = cd;
             }
             return d;
         }
 
-        private bool FindBackground()
+        private bool SampleRingBackground(int inset, out byte[] color, out double dominantFrac)
         {
+            color = new byte[4];
+            dominantFrac = 0.0;
+            if (inset < 0 || inset * 2 >= W || inset * 2 >= H) return false;
+
             Dictionary<int, List<int>> buckets = new Dictionary<int, List<int>>();
             List<int> best = null;
             int total = 0;
 
+            int x0 = inset;
+            int x1 = W - 1 - inset;
+            int y0 = inset;
+            int y1 = H - 1 - inset;
+            int wSpan = x1 - x0 + 1;
+            int hSpan = y1 - y0 + 1;
+
             for (int side = 0; side < 4; side++)
             {
-                int len = (side < 2) ? W : H;
+                int len = (side < 2) ? wSpan : hSpan;
                 int stride = Math.Max(1, len / 900);
                 for (int i = 0; i < len; i += stride)
                 {
-                    int idx;
-                    if (side == 0) idx = i;
-                    else if (side == 1) idx = (H - 1) * W + i;
-                    else if (side == 2) idx = i * W;
-                    else idx = (i + 1) * W - 1;
+                    int px, py;
+                    if (side == 0) { px = x0 + i; py = y0; }
+                    else if (side == 1) { px = x0 + i; py = y1; }
+                    else if (side == 2) { px = x0; py = y0 + i; }
+                    else { px = x1; py = y0 + i; }
 
-                    int offset = idx * 4;
+                    int offset = (py * W + px) * 4;
                     int key = (pixels[offset + 3] < 12)
                         ? -1
                         : (pixels[offset] >> 4)
@@ -266,11 +282,7 @@ namespace ViewSplit
                 }
             }
 
-            if (best == null || total == 0)
-            {
-                Array.Clear(Background, 0, 4);
-                return false;
-            }
+            if (best == null || total == 0) return false;
 
             for (int c = 0; c < 4; c++)
             {
@@ -284,15 +296,69 @@ namespace ViewSplit
                 {
                     if (hist[v] > hist[mode]) mode = v;
                 }
-                Background[c] = (byte)mode;
+                color[c] = (byte)mode;
             }
 
-            if (Background[3] < 12)
+            if (color[3] < 12) Array.Clear(color, 0, 4);
+            dominantFrac = best.Count / (double)total;
+            return dominantFrac > 0.3;
+        }
+
+        private bool FindBackground()
+        {
+            byte[] edgeColor;
+            double edgeFrac;
+            bool edgeOk = SampleRingBackground(0, out edgeColor, out edgeFrac);
+
+            // Check a slightly inset ring in case the image has a thin printed outer frame/border
+            int inset = Math.Max(4, Math.Min(W, H) / 60);
+            byte[] insetColor;
+            double insetFrac;
+            bool insetOk = SampleRingBackground(inset, out insetColor, out insetFrac);
+
+            byte[] chosen = edgeColor;
+            bool ok = edgeOk;
+
+            if (insetOk && edgeOk)
             {
-                Array.Clear(Background, 0, 4);
+                int diff = Math.Abs(edgeColor[3] - insetColor[3]);
+                for (int c = 0; c < 3; c++)
+                {
+                    int cd = Math.Abs(edgeColor[c] - insetColor[c]);
+                    if (cd > diff) diff = cd;
+                }
+                if (diff > 16)
+                {
+                    // Sample interior pixels sparsely to see which color is the true canvas background
+                    int edgeHits = 0;
+                    int insetHits = 0;
+                    int sx = Math.Max(1, W / 80);
+                    int sy = Math.Max(1, H / 80);
+                    for (int y = inset; y < H - inset; y += sy)
+                    {
+                        int rowBase = y * W;
+                        for (int x = inset; x < W - inset; x += sx)
+                        {
+                            int off = (rowBase + x) * 4;
+                            if (DistanceTo(off, edgeColor) <= 20) edgeHits++;
+                            if (DistanceTo(off, insetColor) <= 20) insetHits++;
+                        }
+                    }
+                    if (insetHits > edgeHits * 1.35)
+                    {
+                        chosen = insetColor;
+                        ok = true;
+                    }
+                }
+            }
+            else if (insetOk && !edgeOk)
+            {
+                chosen = insetColor;
+                ok = true;
             }
 
-            return best.Count > total * 0.3;
+            Array.Copy(chosen, Background, 4);
+            return ok;
         }
 
         private void BuildGrid()
@@ -336,42 +402,65 @@ namespace ViewSplit
 
             BuildGrid();
 
-            // Step 1: Detect horizontal rows using true clear gaps (and noise-tolerant retry if needed)
-            List<Span> rowSpans = DetectSpansHorizontal(0, gh - 1, 0, gw - 1, true);
-            List<int> rowCutY = new List<int>();
+            // Step 1: Detect outer border frame thickness (so thin printed frames don't block gap detection)
+            int padTop, padBot, padLeft, padRight;
+            DetectOuterBorder(out padTop, out padBot, out padLeft, out padRight);
+
+            int innerY0 = padTop;
+            int innerY1 = H - 1 - padBot;
+            int innerX0 = padLeft;
+            int innerX1 = W - 1 - padRight;
+            if (innerY1 <= innerY0 + 8) { innerY0 = 0; innerY1 = H - 1; }
+            if (innerX1 <= innerX0 + 8) { innerX0 = 0; innerX1 = W - 1; }
+
+            // Step 2: Try detecting thin printed horizontal grid lines at full Y resolution first
+            List<int> rowCutY = FindThinLinesHorizontal(innerY0, innerY1, innerX0, innerX1);
             List<bool> rowWarnList = new List<bool>();
-            bool rowsHadNoise = false;
-
-            if (rowSpans.Count <= 1)
+            bool rowsFromGridLines = (rowCutY.Count > 0);
+            if (rowsFromGridLines)
             {
-                // Retry with tiny noise tolerance in case JPEG speckle or stray 1-2px shadow crosses the row gap
-                List<Span> softRows = DetectSpansHorizontal(0, gh - 1, 0, gw - 1, false);
-                if (softRows.Count >= 2)
-                {
-                    rowSpans = softRows;
-                    rowsHadNoise = true;
-                }
+                for (int r = 0; r < rowCutY.Count; r++) rowWarnList.Add(false);
             }
-
-            if (rowSpans.Count >= 2)
+            else
             {
-                // Compute full-resolution horizontal dividers in the cleanest slice of each gap
-                for (int r = 0; r < rowSpans.Count - 1; r++)
+                // Step 2b: Fall back to whitespace row gaps (using inner frame bounds)
+                int gy0 = Plan.Limit(innerY0 / step, 0, gh - 1);
+                int gy1 = Plan.Limit(innerY1 / step, gy0, gh - 1);
+                int gx0 = Plan.Limit(innerX0 / step, 0, gw - 1);
+                int gx1 = Plan.Limit(innerX1 / step, gx0, gw - 1);
+
+                List<Span> rowSpans = DetectSpansHorizontal(gy0, gy1, gx0, gx1, true);
+                bool rowsHadNoise = false;
+
+                if (rowSpans.Count <= 1)
                 {
-                    int gStart = rowSpans[r].End + 1;
-                    int gEnd = rowSpans[r + 1].Start - 1;
-                    if (gEnd < gStart)
+                    List<Span> softRows = DetectSpansHorizontal(gy0, gy1, gx0, gx1, false);
+                    if (softRows.Count >= 2)
                     {
-                        int mid = (rowSpans[r].End + rowSpans[r + 1].Start) / 2;
-                        rowCutY.Add(mid * step);
-                        rowWarnList.Add(true);
+                        rowSpans = softRows;
+                        rowsHadNoise = true;
                     }
-                    else
+                }
+
+                if (rowSpans.Count >= 2)
+                {
+                    for (int r = 0; r < rowSpans.Count - 1; r++)
                     {
-                        int bestGy = BestGapSliceHorizontal(gStart, gEnd, 0, gw - 1);
-                        int py = Plan.Limit(bestGy * step, 1, H - 1);
-                        rowCutY.Add(py);
-                        rowWarnList.Add(rowsHadNoise && GapHasStrongInkHorizontal(bestGy, 0, gw - 1));
+                        int gStart = rowSpans[r].End + 1;
+                        int gEnd = rowSpans[r + 1].Start - 1;
+                        if (gEnd < gStart)
+                        {
+                            int mid = (rowSpans[r].End + rowSpans[r + 1].Start) / 2;
+                            rowCutY.Add(Plan.Limit(mid * step, 1, H - 1));
+                            rowWarnList.Add(true);
+                        }
+                        else
+                        {
+                            int bestGy = BestGapSliceHorizontal(gStart, gEnd, gx0, gx1);
+                            int py = Plan.Limit(bestGy * step, 1, H - 1);
+                            rowCutY.Add(py);
+                            rowWarnList.Add(rowsHadNoise && GapHasStrongInkHorizontal(bestGy, gx0, gx1));
+                        }
                     }
                 }
             }
@@ -385,18 +474,164 @@ namespace ViewSplit
                 AutoHWarn[r] = rowWarnList[r];
             }
 
-            // Step 2: Independently analyze columns inside EACH row band!
+            // Step 3: Independently analyze columns inside EACH row band!
+            // (Checks thin printed vertical grid lines FIRST, then falls back to whitespace gap detection!)
             AutoRowVCuts = new int[rowCount][][];
             AutoRowVWarn = new bool[rowCount][];
 
             for (int r = 0; r < rowCount; r++)
             {
-                int yStart = (r == 0) ? 0 : rowCutY[r - 1];
-                int yEnd = (r == rowCount - 1) ? H : rowCutY[r];
-                bool[] vWarn;
-                AutoRowVCuts[r] = DetectRowColumns(yStart, yEnd, rowCount == 1, out vWarn);
-                AutoRowVWarn[r] = vWarn;
+                int yStart = (r == 0) ? innerY0 : (rowCutY[r - 1] + 2);
+                int yEnd = (r == rowCount - 1) ? (innerY1 + 1) : (rowCutY[r] - 2);
+                if (yEnd <= yStart + 4)
+                {
+                    yStart = (r == 0) ? 0 : rowCutY[r - 1];
+                    yEnd = (r == rowCount - 1) ? H : rowCutY[r];
+                }
+
+                List<int> vLines = FindThinLinesVertical(yStart, yEnd - 1, innerX0, innerX1);
+                if (vLines.Count > 0)
+                {
+                    int[][] vc = new int[vLines.Count][];
+                    bool[] vw = new bool[vLines.Count];
+                    for (int c = 0; c < vLines.Count; c++)
+                    {
+                        vc[c] = FlatV(vLines[c]);
+                        vw[c] = false;
+                    }
+                    AutoRowVCuts[r] = vc;
+                    AutoRowVWarn[r] = vw;
+                }
+                else
+                {
+                    bool[] vWarn;
+                    AutoRowVCuts[r] = DetectRowColumns(yStart, yEnd, innerX0, innerX1, rowCount == 1, out vWarn);
+                    AutoRowVWarn[r] = vWarn;
+                }
             }
+        }
+
+        private void DetectOuterBorder(out int padTop, out int padBot, out int padLeft, out int padRight)
+        {
+            padTop = 0; padBot = 0; padLeft = 0; padRight = 0;
+            int maxPadY = Math.Min(12, H / 40);
+            int maxPadX = Math.Min(12, W / 40);
+            int xs = Math.Max(1, W / 500);
+            int ys = Math.Max(1, H / 500);
+
+            for (int y = 0; y < maxPadY; y++)
+            {
+                if (RowCoverage(y, 0, W - 1, xs, 20) >= 0.70) padTop = y + 1;
+                else break;
+            }
+            for (int y = H - 1; y >= H - maxPadY; y--)
+            {
+                if (RowCoverage(y, 0, W - 1, xs, 20) >= 0.70) padBot = H - y;
+                else break;
+            }
+            for (int x = 0; x < maxPadX; x++)
+            {
+                if (ColCoverage(x, 0, H - 1, ys, 20) >= 0.70) padLeft = x + 1;
+                else break;
+            }
+            for (int x = W - 1; x >= W - maxPadX; x--)
+            {
+                if (ColCoverage(x, 0, H - 1, ys, 20) >= 0.70) padRight = W - x;
+                else break;
+            }
+        }
+
+        private double RowCoverage(int y, int x0, int x1, int xStride, int threshold)
+        {
+            int hits = 0, total = 0;
+            int rowBase = y * W;
+            for (int x = x0; x <= x1; x += xStride)
+            {
+                if (Distance((rowBase + x) * 4) > threshold) hits++;
+                total++;
+            }
+            return (total > 0) ? (hits / (double)total) : 0.0;
+        }
+
+        private double ColCoverage(int x, int y0, int y1, int yStride, int threshold)
+        {
+            int hits = 0, total = 0;
+            for (int y = y0; y <= y1; y += yStride)
+            {
+                if (Distance((y * W + x) * 4) > threshold) hits++;
+                total++;
+            }
+            return (total > 0) ? (hits / (double)total) : 0.0;
+        }
+
+        private List<int> FindThinLinesHorizontal(int y0, int y1, int x0, int x1)
+        {
+            int len = y1 - y0 + 1;
+            if (len < 32) return new List<int>();
+            int xStride = Math.Max(1, (x1 - x0 + 1) / 700);
+            double[] cov = new double[len];
+            for (int i = 0; i < len; i++)
+            {
+                cov[i] = RowCoverage(y0 + i, x0, x1, xStride, 24);
+            }
+            return ExtractThinLines(cov, y0, len);
+        }
+
+        private List<int> FindThinLinesVertical(int y0, int y1, int x0, int x1)
+        {
+            int len = x1 - x0 + 1;
+            if (len < 32 || y1 - y0 < 16) return new List<int>();
+            int yStride = Math.Max(1, (y1 - y0 + 1) / 700);
+            double[] cov = new double[len];
+            for (int i = 0; i < len; i++)
+            {
+                cov[i] = ColCoverage(x0 + i, y0, y1, yStride, 24);
+            }
+            return ExtractThinLines(cov, x0, len);
+        }
+
+        private static List<int> ExtractThinLines(double[] cov, int offset, int len)
+        {
+            List<int> result = new List<int>();
+            int maxThick = Math.Max(8, len / 100);
+            int minPos = Math.Max(4, (int)(len * 0.05));
+            int maxPos = Math.Min(len - 5, (int)(len * 0.95));
+            int flankWin = Math.Max(6, Math.Min(22, len / 40));
+
+            int i = 0;
+            while (i < len)
+            {
+                if (cov[i] < 0.65) { i++; continue; }
+                int s = i;
+                while (i < len && cov[i] >= 0.65) i++;
+                int e = i - 1;
+                int thick = e - s + 1;
+                if (thick > maxThick) continue;
+
+                int center = (s + e) / 2;
+                if (center < minPos || center > maxPos) continue;
+
+                double peak = 0.0;
+                int best = s;
+                for (int k = s; k <= e; k++)
+                {
+                    if (cov[k] > peak) { peak = cov[k]; best = k; }
+                }
+                if (peak < 0.72) continue;
+
+                int leftLo = Math.Max(0, s - flankWin);
+                int rightHi = Math.Min(len - 1, e + flankWin);
+                double leftMin = 1.0;
+                for (int k = leftLo; k < s; k++) { if (cov[k] < leftMin) leftMin = cov[k]; }
+                double rightMin = 1.0;
+                for (int k = e + 1; k <= rightHi; k++) { if (cov[k] < rightMin) rightMin = cov[k]; }
+
+                if (leftMin < 0.18 && rightMin < 0.18)
+                {
+                    result.Add(offset + best);
+                }
+            }
+            return result;
         }
 
         private bool GapHasStrongInkHorizontal(int gy, int gx0, int gx1)
@@ -647,17 +882,19 @@ namespace ViewSplit
             return best;
         }
 
-        private int[][] DetectRowColumns(int yStart, int yEnd, bool singleRow, out bool[] warn)
+        private int[][] DetectRowColumns(int yStart, int yEnd, int xStart, int xEnd, bool singleRow, out bool[] warn)
         {
             int gy0 = Plan.Limit(yStart / step, 0, gh - 1);
             int gy1 = Plan.Limit((yEnd - 1) / step, gy0, gh - 1);
+            int gx0 = Plan.Limit(xStart / step, 0, gw - 1);
+            int gx1 = Plan.Limit(xEnd / step, gx0, gw - 1);
 
-            List<Span> colSpans = DetectSpansVertical(gy0, gy1, 0, gw - 1, true);
+            List<Span> colSpans = DetectSpansVertical(gy0, gy1, gx0, gx1, true);
             bool softUsed = false;
 
             if (colSpans.Count <= 1)
             {
-                List<Span> softCols = DetectSpansVertical(gy0, gy1, 0, gw - 1, false);
+                List<Span> softCols = DetectSpansVertical(gy0, gy1, gx0, gx1, false);
                 if (softCols.Count >= 2)
                 {
                     colSpans = softCols;
