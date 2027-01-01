@@ -1,0 +1,14 @@
+# Compiled binaries (download prebuilt from Releases or run build.bat)
+*.exe
+*.pdb
+bin/
+obj/
+
+# Temporary / editor files
+.vs/
+*.user
+*.suo
+*.tmp
+*.log
+Thumbs.db
+desktop.ini
